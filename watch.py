@@ -133,10 +133,8 @@ CLIMB_STEP = 50
 OPEN_JAW = [(HOME, "DUB", "WAW"), ("DC", "DUB", "WAW"), (HOME, "BER", "WAW"), ("DC", "BER", "WAW")]   # Lima/Buenos Aires dropped 11-21 (Jack)
 OPEN_JAW_DATES = 3
 # Paused 11-30 (Jack booked the city trip): no city or two-city checks, only TRIPS (Madeira).
-# Set CITIES_PAUSED=0 (or change the default) to bring them back.
+# The page keeps showing their last checked prices. Set CITIES_PAUSED=0 to bring the checks back.
 CITIES_PAUSED = os.environ.get("CITIES_PAUSED", "1") == "1"
-if CITIES_PAUSED:
-    OPEN_JAW = []
 OPEN_JAW_COMBOS = {f"{g}:{x}-{y}" for g, a, b in OPEN_JAW for x, y in ((a, b), (b, a))}
 
 # Multi-stop trips (Jack, 11-22): home -> stop 1 (n nights) -> stop 2 (m nights) -> home.
@@ -1109,7 +1107,8 @@ def open_jaw_rows(c, g, current):
             continue
         cities = {code: city for code, city, _ in g["dests"]}
         for into, home_from in ((a, b), (b, a)):
-            row = c.execute("SELECT depart, ret, price, origin, seen FROM openjaw WHERE combo=? AND seen >= datetime('now', '-3 days')",
+            row = c.execute("SELECT depart, ret, price, origin, seen FROM openjaw WHERE combo=?"
+                            + ("" if CITIES_PAUSED else " AND seen >= datetime('now', '-3 days')"),   # paused: keep last
                             (f"{gkey}:{into}-{home_from}",)).fetchone()
             if not row:
                 continue
@@ -1196,6 +1195,21 @@ def build_site(c, current):
     c.commit()
     seed_open_jaw_history(c)
     lows = {r[0]: r[1:] for r in c.execute("SELECT dest, price, depart, ret, found, origin FROM lows")}
+    paused = {}                           # key -> when it was last checked (cities are paused)
+    if CITIES_PAUSED:
+        current = dict(current)           # page only; alerts/lows use the real one
+        for g in GROUPS:
+            for code, _, _ in g["dests"]:
+                key = rkey(g, code)
+                row = c.execute("SELECT price, depart, origin, seen FROM snapshots WHERE dest=? "
+                                "ORDER BY seen DESC LIMIT 1", (key,)).fetchone()
+                if not row or key in current:
+                    continue
+                r2 = c.execute("SELECT ret FROM calendar WHERE dest=? AND depart=? ORDER BY price LIMIT 1",
+                               (key, row[1])).fetchone()
+                ret = r2[0] if r2 else (date.fromisoformat(row[1]) + timedelta(days=STAY_DAYS)).isoformat()
+                current[key] = (row[1], ret, row[0], row[2])
+                paused[key] = row[3]
 
     try:
         from zoneinfo import ZoneInfo
@@ -1206,7 +1220,7 @@ def build_site(c, current):
     start, end = departure_window(STAYS[-1])[0], departure_window(STAYS[0])[1]
 
     sections = []
-    for g in ([] if CITIES_PAUSED else GROUPS):
+    for g in GROUPS:
         names = {rkey(g, d[0]): (d[0], d[1]) for d in g["dests"]}
         order = sorted((k for k in names if k in lows),
                        key=lambda k: current[k][2] if k in current else lows[k][0])
@@ -1219,6 +1233,8 @@ def build_site(c, current):
                 dep, ret, price, origin = cur
                 low = ('<span class="now"><b>All-time low</b></span>' if price - lp < 1 else
                        f'<span class="now">All-time low {money(lp)} · {pretty(ldep)} · found {pretty(found)}</span>')
+                if key in paused:
+                    low += f'<span class="now">Checks paused · last checked {pretty(paused[key][:10])}</span>'
             else:                         # city failed this check: fall back to the record
                 dep, ret, price, origin = ldep, lret, lp, lorig or g["origins"][0]
                 low = '<span class="now">All-time low · not checked this time</span>'
@@ -1519,7 +1535,7 @@ def main():
     c.executemany("INSERT INTO snapshots(dest, price, depart, origin) VALUES (?,?,?,?)",
                   [(k, v[2], v[0], v[3]) for k, v in current.items()])
     c.commit()
-    if flex:
+    if flex and not CITIES_PAUSED:
         try:
             check_open_jaws(c, current)
         except Exception as e:            # bonus feature; never block the rest
