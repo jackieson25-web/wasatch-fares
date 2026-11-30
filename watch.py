@@ -7,6 +7,7 @@ you when one drops well below that.
 Run:  python watch.py           (live, needs IGNAV_API_KEY)
       MOCK=1 python watch.py    (fake fares, for testing)
 """
+import base64
 import json
 import os
 import random
@@ -150,6 +151,14 @@ TRIP_LINKS = {}                     # route key -> Google Flights link for trips
 # Test mode: fresh prices, then ONLY the weekly summary, sent to SMTP_USER alone with [TEST].
 TEST_DIGEST = os.environ.get("TEST_DIGEST") == "1"
 
+# Airline-sold fares only (Jack, 11-30): Ignav's cheapest price is sometimes only sold by a
+# discount agency (holidaybreakz: a $326 pp "Dublin" fare that Google Flights didn't show).
+# When a city's price is this far under its usual fare, it's rechecked with booking-links and only
+# counts if an airline sells it; the airline's own price is used. Two-city trips are always checked.
+AIRLINE_CHECK_RATIO = 0.90
+AIRLINE_CHECK_DATES = 2             # cheapest departure dates tried per city
+AIRLINE_CHECK_ITINERARIES = 3       # cheapest itineraries tried per date
+
 
 def log(*a):
     print(datetime.now().strftime("%H:%M:%S"), *a, flush=True)
@@ -279,8 +288,65 @@ def verify(g, dest, dates):
     return (dep, ret, per_person(best["price"]["amount"]), airport), best
 
 
-def flight_details(g, origin, dest, depart, ret, best=None):
-    """Airline, stops and a booking link for one date pair (1-2 API calls)."""
+def airline_offer(ignav_id, total=None):
+    """What it costs to buy an itinerary straight from the airline(s), as a party total.
+    Returns (total, url, seller) or None when some part of it is only sold by agencies
+    (or Ignav has no links for it). 1 request; a 404 'itinerary_not_found' isn't billed."""
+    if not ignav_id:
+        return None
+    try:
+        data = api("/api/fares/booking-links", {"ignav_id": ignav_id})
+    except RuntimeError as e:
+        log(f"    booking links: {str(e)[:100]}")
+        return None
+    opts = data.get("booking_options") or []
+    if not opts:
+        return None
+    cost, url, sellers, agencies = 0.0, None, [], set()
+    for opt in opts:                      # one link per option is needed; links within it are alternatives
+        best = None
+        for l in opt.get("links", []):
+            amount = (l.get("price") or {}).get("amount") or 0
+            if l.get("provider_type") != "airline":
+                agencies.add(l.get("provider_name") or "?")
+            elif l.get("url") and amount > 0 and (best is None or amount < best[0]):
+                u = l["url"] if l["url"].startswith("http") else "https://" + l["url"]
+                best = (float(amount), u, l.get("provider_name") or "airline")
+        if best is None:
+            log(f"    agency-only ({', '.join(sorted(agencies))[:80]}), skipped")
+            return None
+        cost += best[0]
+        url = url or best[1]
+        sellers.append(best[2])
+    # Link prices should be the party total like the itinerary's; if they look per person, scale up.
+    if total and ADULTS > 1 and abs(cost * ADULTS - float(total)) < abs(cost - float(total)):
+        cost *= ADULTS
+    return cost, url, " + ".join(dict.fromkeys(sellers))
+
+
+def airline_round_trip(g, dest, dates):
+    """Cheapest airline-sold fare among the cheapest few dates in `dates`
+    [(depart, return, price, airport)]. Returns ((depart, return, pp price, airport), itinerary,
+    url, seller) or None if every itinerary tried was agency-only."""
+    tried = set()
+    for dep, ret, price, airport in sorted(dates, key=lambda x: x[2]):
+        if (dep, ret) in tried:
+            continue
+        tried.add((dep, ret))
+        if len(tried) > AIRLINE_CHECK_DATES:
+            break
+        origin = g["origins"][0] if g.get("exclude") else airport
+        for it in round_trip(g, origin, dest, dep, ret)[:AIRLINE_CHECK_ITINERARIES]:
+            offer = airline_offer(it.get("ignav_id"), it["price"]["amount"])
+            if offer:
+                ap = it["outbound"]["segments"][0].get("departure_airport") or airport
+                return (dep, ret, per_person(offer[0]), ap), it, offer[1], offer[2]
+    return None
+
+
+def flight_details(g, origin, dest, depart, ret, best=None, url=None):
+    """Airline, stops and a booking link for one date pair. The link is the airline's own
+    site when Ignav has one, else Google Flights (never an agency, Jack 11-30)."""
     link = gflights(origin, dest, depart, ret)
     if MOCK:
         r = random.Random(dest + depart)
@@ -294,15 +360,10 @@ def flight_details(g, origin, dest, depart, ret, best=None):
         segs = best["outbound"].get("segments", [])
         airline = best["outbound"].get("carrier") or (segs[0]["operating_carrier_name"] if segs else None)
         stops = max(0, len(segs) - 1)
-        try:
-            links = api("/api/fares/booking-links", {"ignav_id": best["ignav_id"]})
-            for opt in links.get("booking_options", []):
-                for l in opt.get("links", []):
-                    if l.get("url"):
-                        return airline, stops, l["url"]
-        except RuntimeError:
-            pass
-        return airline, stops, link
+        if url is None:
+            offer = airline_offer(best.get("ignav_id"), best["price"]["amount"])
+            url = offer[1] if offer else None
+        return airline, stops, url or link
     except Exception as e:
         log(f"  details for {dest} failed: {e}")
         return None, None, link
@@ -691,13 +752,14 @@ def send_climbs(c, climbs):
 
 
 def open_jaw_search(g, into, home_from, dep, ret):
-    """Cheapest per-person fare: home -> `into` on dep, `home_from` -> home on ret. (1 request)"""
+    """Itineraries home -> `into` on dep, `home_from` -> home on ret, cheapest first:
+    [(pp price, airport, ignav_id, party total)]. (1 request)"""
     stops = max(stops_for(g, into), stops_for(g, home_from))
     data = api("/api/fares/search", {"market": "US", "adults": ADULTS, "legs": [
         {"origin": g["origins"][0], "destination": into, "departure_date": dep, "max_stops": stops},
         {"origin": home_from, "destination": g["origins"][0], "departure_date": ret, "max_stops": stops}]})
     skip = set(g.get("exclude", ()))
-    best = None
+    out = []
     for it in data.get("itineraries", []):
         legs = it.get("legs") or []
         if not legs or not it.get("price"):
@@ -705,15 +767,14 @@ def open_jaw_search(g, into, home_from, dep, ret):
         first, last = legs[0].get("segments") or [{}], legs[-1].get("segments") or [{}]
         if first[0].get("departure_airport") in skip or last[-1].get("arrival_airport") in skip:
             continue
-        price = per_person(it["price"]["amount"])
-        if best is None or price < best[0]:
-            best = (price, first[0].get("departure_airport") or g["origins"][0])
-    return best
+        out.append((per_person(it["price"]["amount"]), first[0].get("departure_airport") or g["origins"][0],
+                    it.get("ignav_id"), it["price"]["amount"]))
+    return sorted(out, key=lambda x: x[0])     # cheapest first; airline check happens in check_open_jaws
 
 
 def mock_open_jaw(combo, dep, rt_price, airport):
     r = random.Random(combo + dep)
-    return round(rt_price * r.uniform(0.95, 1.3)), airport
+    return [(round(rt_price * r.uniform(0.95, 1.3)), airport, None, None)]
 
 
 def oj_key(combo):
@@ -763,15 +824,34 @@ def check_open_jaws(c, current):
             plan.append((g, gkey, into, home_from, combo))
     results = fetch_all(jobs)
     for g, gkey, into, home_from, combo in plan:
-        best = None
+        cands = []                        # (pp, airport, ignav_id, total, dep, ret) across dates
         for (cb, dep, ret), (res, err) in results.items():
             if cb != combo:
                 continue
             if err:
                 log(f"  two-city {combo} {dep}: {str(err)[:120]}")
                 continue
-            if res and (best is None or res[0] < best[2]):
-                best = (dep, ret, res[0], res[1])
+            cands += [(*x, dep, ret) for x in res or []]
+        cands.sort(key=lambda x: x[0])
+        best, tries = None, 0
+        for pp, airport, ignav_id, total, dep, ret in cands:
+            if MOCK:
+                best = (dep, ret, pp, airport)
+                break
+            if not ignav_id:
+                continue
+            tries += 1
+            if tries > AIRLINE_CHECK_ITINERARIES * 2:
+                break
+            offer = airline_offer(ignav_id, total)
+            if offer:
+                best = (dep, ret, per_person(offer[0]), airport)
+                if best[2] > pp + 1:
+                    log(f"  two-city {combo}: cheapest ${cands[0][0]:.0f} pp was agency-sold; "
+                        f"airline price ${best[2]:.0f} pp")
+                break
+        if cands and not best:
+            log(f"  two-city {combo}: no airline-sold fare in the {tries} cheapest, skipped")
         if best:
             rt_now = current.get(rkey(g, into), (None, None, None))[2]
             c.execute("INSERT OR REPLACE INTO openjaw(combo, depart, ret, price, origin, rt_price, seen) "
@@ -786,9 +866,7 @@ def trip_link(t, origin, dep, hop_date, ret):
     if len(t["legs"]) == 1:
         return gflights(origin, t["legs"][0][0], dep, ret)
     (a, _, _), (b, _, _) = t["legs"]
-    return ("https://www.google.com/travel/flights?q=" +
-            quote(f"Flights from {origin} to {a} on {dep}, {a} to {b} on {hop_date}, {b} to {origin} on {ret} "
-                  f"for {ADULTS} adults"))
+    return gflights_tfs([(origin, a, dep), (a, b, hop_date), (b, origin, ret)])
 
 
 def priced(data):
@@ -837,7 +915,7 @@ def check_trip(c, t):
                 continue
             if not res:
                 continue
-            main_p, airport = res
+            main_p, airport = res[0][:2]          # (not airline-checked; no 2-stop trip is active)
         tot = main_p + hops[hop_date]
         if best is None or tot < best[2]:
             best = (dep, ret, tot, airport, main_p, hops[hop_date], hop_date)
@@ -879,8 +957,20 @@ def check_round_trip(c, t, g):
                 continue
             if not its:
                 continue
-            price = per_person(its[0]["price"]["amount"])
-            airport = its[0]["outbound"]["segments"][0].get("departure_airport") or g["origins"][0]
+            pick = its[0]
+            if per_person(pick["price"]["amount"]) <= t["usual"] * AIRLINE_CHECK_RATIO:
+                pick = None                       # big drop: only count it if an airline sells it
+                for it in its[:AIRLINE_CHECK_ITINERARIES]:
+                    offer = airline_offer(it.get("ignav_id"), it["price"]["amount"])
+                    if offer:
+                        pick = dict(it, price={**it["price"], "amount": offer[0]})
+                        TRIP_LINKS[(t["key"], dep)] = offer[1]
+                        break
+                if pick is None:
+                    log(f"  {t['key']} {dep}: ${per_person(its[0]['price']['amount']):.0f} pp is agency-only, skipped")
+                    continue
+            price = per_person(pick["price"]["amount"])
+            airport = pick["outbound"]["segments"][0].get("departure_airport") or g["origins"][0]
         if best is None or price < best[2]:
             best = (dep, ret, price, airport, price, None, None)
     if best:
@@ -935,10 +1025,32 @@ def trip_rows(c, current, lows):
 </section>"""
 
 
+def gflights_tfs(legs):
+    """Google Flights multi-city search link. Google ignores multi-city wording in ?q= (it drops to
+    its home page), so this builds the encoded `tfs` search it uses itself (Jack, 11-30).
+    legs: [(from, to, YYYY-MM-DD)]."""
+    def varint(n):
+        out = b""
+        while True:
+            low, n = n & 0x7F, n >> 7
+            if not n:
+                return out + bytes([low])
+            out += bytes([low | 0x80])
+
+    def text(field, s):
+        s = s.encode() if isinstance(s, str) else s
+        return varint(field << 3 | 2) + varint(len(s)) + s
+
+    def num(field, n):
+        return varint(field << 3) + varint(n)
+    msg = b"".join(text(3, text(2, d) + text(13, text(2, a)) + text(14, text(2, b))) for a, b, d in legs)
+    msg += num(8, 1) * ADULTS + num(9, 1) + num(19, 3)       # adults, economy, multi-city
+    return ("https://www.google.com/travel/flights/search?tfs=" +
+            base64.urlsafe_b64encode(msg).decode().rstrip("=") + "&hl=en&curr=USD")
+
+
 def gflights_multi(origin, into, home_from, depart, ret):
-    return ("https://www.google.com/travel/flights?q=" +
-            quote(f"Flights from {origin} to {into} on {depart} and from {home_from} to {origin} on {ret} "
-                  f"for {ADULTS} adults"))
+    return gflights_tfs([(origin, into, depart), (home_from, origin, ret)])
 
 
 # Sequential ramp (one hue): darker green = cheaper. Light/dark mode steps, text ink per step.
@@ -1033,6 +1145,38 @@ SITE = Path(os.environ.get("SITE_DIR", "site"))
 
 def money(x):
     return f"${x:,.0f}"
+
+
+def drop_agency_history(c):
+    """One time (11-30): before the airline-only check, agency fares got into the history
+    (Dublin $326/$452 pp). Drop city prices past the Great-deal line, which no airline fare
+    has hit, and restart two-city history, since every two-city price was unchecked."""
+    if meta_get(c, "agency_cleanup") == "1":
+        return False
+    for g in GROUPS:
+        for code, _, seed in g["dests"]:
+            key, floor = rkey(g, code), seed * g.get("great", GREAT)
+            n = c.execute("DELETE FROM snapshots WHERE dest=? AND price < ?", (key, floor)).rowcount
+            low = c.execute("SELECT price FROM lows WHERE dest=?", (key,)).fetchone()
+            if not n and not (low and low[0] < floor):
+                continue
+            c.execute("DELETE FROM lows WHERE dest=?", (key,))
+            best = c.execute("SELECT price, depart, origin, seen FROM snapshots WHERE dest=? "
+                             "ORDER BY price LIMIT 1", (key,)).fetchone()
+            if best:
+                ret = (date.fromisoformat(best[1]) + timedelta(days=STAY_DAYS)).isoformat()
+                c.execute("INSERT INTO lows(dest, price, depart, ret, found, origin) VALUES (?,?,?,?,?,?)",
+                          (key, best[0], best[1], ret, best[3][:10], best[2]))
+            log(f"cleanup: {key} dropped {n} agency-looking price(s) under ${floor:.0f}"
+                + (f"; all-time low now ${best[0]:.0f}" if best else ""))
+    for combo in OPEN_JAW_COMBOS:
+        for table, col in (("snapshots", "dest"), ("lows", "dest")):
+            c.execute(f"DELETE FROM {table} WHERE {col}=?", (oj_key(combo),))
+        c.execute("DELETE FROM openjaw WHERE combo=?", (combo,))
+    meta_set(c, "agency_cleanup", "1")
+    c.commit()
+    log("cleanup: two-city history restarted (airline-sold prices only from now on)")
+    return True
 
 
 def build_site(c, current):
@@ -1249,7 +1393,8 @@ def main():
         log(f"travel window {TRIP_START} to {TRIP_END} has passed; nothing to check")
         return
     today_mt = mountain_now().date().isoformat()
-    flex = meta_get(c, "flex_day") != today_mt          # first run of the day: all trip lengths
+    cleaned = not MOCK and not TEST_DIGEST and drop_agency_history(c)
+    flex = cleaned or meta_get(c, "flex_day") != today_mt   # first run of the day: all trip lengths
     run_stays = STAYS if flex else [STAY_DAYS]
     log(f"{'/'.join(map(str, run_stays))}-night trips{' (daily all-lengths check)' if flex else ''}, "
         f"window {pretty(TRIP_START.isoformat())} to {pretty(TRIP_END.isoformat())}, {stops_label()}")
@@ -1294,7 +1439,26 @@ def main():
                 log(f"{g['short']}-{code}: only {'/'.join(g['exclude'])} fares on the cheapest date, skipping")
                 continue
             dates = [v]
-        current[key] = min(dates, key=lambda x: x[2])
+        cheapest = min(dates, key=lambda x: x[2])
+        book_url = None
+        if not MOCK and cheapest[2] <= seed * AIRLINE_CHECK_RATIO:
+            try:
+                ok = airline_round_trip(g, code, dates)
+            except Exception as e:
+                log(f"{g['short']}-{code}: airline check failed: {e}")
+                errors += 1
+                continue
+            if ok is None:
+                log(f"{g['short']}-{code}: ${cheapest[2]:.0f} pp is only sold by agencies; no airline fare "
+                    f"on the {AIRLINE_CHECK_DATES} cheapest dates, so no price this run")
+                continue
+            row, best_it, book_url, seller = ok
+            if row[2] > cheapest[2] + 1:
+                log(f"{g['short']}-{code}: ${cheapest[2]:.0f} pp was agency-sold; {seller} sells "
+                    f"{pretty(row[0])} for ${row[2]:.0f} pp")
+            cheapest = row
+            dates = [d for d in dates if d[2] >= row[2]] + [row]   # cheaper dates were agency-only
+        current[key] = cheapest
         if g.get("fixed_normal"):
             dep, ret, price, origin = current[key]
             ratio, normal, trusted = price / seed, seed, True
@@ -1310,7 +1474,7 @@ def main():
         if prev is not None and price > prev * 0.9:
             log(f"  already alerted at ${prev:.0f} recently, skipping")
             continue
-        airline, stops, link = flight_details(g, origin, code, dep, ret, best_it)
+        airline, stops, link = flight_details(g, origin, code, dep, ret, best_it, book_url)
         others = sorted([x for x in dates if x[2] <= price * 1.08 and x[0] != dep])[:8]
         found.append(dict(key=key, dest=code, origin=origin, name=name, price=price, normal=round(normal),
                           tier=tier, pct=round(100 * (1 - ratio)), depart=dep, ret=ret, airline=airline,
@@ -1329,7 +1493,7 @@ def main():
         dep, ret, price, origin, main_p, hop_p, hop_date = res
         current[key] = (dep, ret, price, origin)
         names[key] = (t["name"], t["code"])
-        TRIP_LINKS[key] = link = trip_link(t, origin, dep, hop_date, ret)
+        TRIP_LINKS[key] = link = TRIP_LINKS.get((key, dep)) or trip_link(t, origin, dep, hop_date, ret)
         ratio = price / t["usual"]
         tier = "Scorching deal" if ratio <= SCORCHING else "Great deal" if ratio <= GREAT_TRIP else None
         how = f"(ticket ${main_p:.0f} + hop ${hop_p:.0f} on {hop_date})" if hop_p else f"{nights(dep, ret)}n round trip"
