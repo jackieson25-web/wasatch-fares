@@ -1,0 +1,30 @@
+name: Inspect a trip
+
+on:
+  workflow_dispatch:
+    inputs:
+      legs:
+        description: "Flights, e.g. SLC-WAW-2027-05-09,DUB-SLC-2027-05-20"
+        required: true
+      stops:
+        description: "Max stops per flight"
+        default: "1"
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Look up flights and sellers
+        env:
+          IGNAV_API_KEY: ${{ secrets.IGNAV_API_KEY }}
+          LEGS: ${{ inputs.legs }}
+          STOPS: ${{ inputs.stops }}
+        run: python inspect_trip.py
