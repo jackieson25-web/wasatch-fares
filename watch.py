@@ -135,6 +135,9 @@ OPEN_JAW_DATES = 3
 # Paused 11-30 (Jack booked the city trip): no city or two-city checks, only TRIPS (Madeira).
 # The page keeps showing their last checked prices. Set CITIES_PAUSED=0 to bring the checks back.
 CITIES_PAUSED = os.environ.get("CITIES_PAUSED", "1") == "1"
+# Page-only markup (Jack, 11-30): shown Warsaw/Dublin prices are raised by this factor, including
+# two-city trips that touch them. Stored prices, alerts and emails stay real. {} = off.
+PAGE_MARKUP = {"WAW": 1.25, "DUB": 1.25}
 OPEN_JAW_COMBOS = {f"{g}:{x}-{y}" for g, a, b in OPEN_JAW for x, y in ((a, b), (b, a))}
 
 # Multi-stop trips (Jack, 11-22): home -> stop 1 (n nights) -> stop 2 (m nights) -> home.
@@ -1183,6 +1186,30 @@ def drop_agency_history(c):
     return True
 
 
+def marked_up_copy(c, current):
+    """In-memory copy of the price db with PAGE_MARKUP applied, for building the page only.
+    A two-city trip touching a marked-up city is raised once (the larger factor), not per city."""
+    m = sqlite3.connect(":memory:")
+    c.backup(m)
+    cur = dict(current)
+    for g in GROUPS:
+        for code, f in PAGE_MARKUP.items():
+            k = rkey(g, code)
+            for table in ("snapshots", "lows", "calendar"):
+                m.execute(f"UPDATE {table} SET price = price * ? WHERE dest = ?", (f, k))
+            if k in cur:
+                d, r, p, o = cur[k]
+                cur[k] = (d, r, p * f, o)
+    for combo in OPEN_JAW_COMBOS:
+        f = max([PAGE_MARKUP[x] for x in combo.split(":")[1].split("-") if x in PAGE_MARKUP], default=1)
+        if f != 1:
+            for table in ("snapshots", "lows"):
+                m.execute(f"UPDATE {table} SET price = price * ? WHERE dest = ?", (f, oj_key(combo)))
+            m.execute("UPDATE openjaw SET price = price * ? WHERE combo = ?", (f, combo))
+    m.commit()
+    return m, cur
+
+
 def build_site(c, current):
     """Write site/index.html: lowest fare ever found per city, plus today's cheapest.
     The lowest-ever record is kept in its own table so it survives price-history cleanup."""
@@ -1553,6 +1580,10 @@ def main():
 
     try:
         build_site(c, current)
+        if PAGE_MARKUP:                   # rebuild the page from a marked-up copy (real db untouched)
+            m, shown = marked_up_copy(c, current)
+            build_site(m, shown)
+            m.close()
     except Exception as e:            # the page is a bonus; never block alerts
         log(f"page build failed: {e}")
 
