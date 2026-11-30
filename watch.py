@@ -132,6 +132,11 @@ CLIMB_STEP = 50
 # Checked once a day on the 3 cheapest dates of the first city's round trips (~18 requests a day).
 OPEN_JAW = [(HOME, "DUB", "WAW"), ("DC", "DUB", "WAW"), (HOME, "BER", "WAW"), ("DC", "BER", "WAW")]   # Lima/Buenos Aires dropped 11-21 (Jack)
 OPEN_JAW_DATES = 3
+# Paused 11-30 (Jack booked the city trip): no city or two-city checks, only TRIPS (Madeira).
+# Set CITIES_PAUSED=0 (or change the default) to bring them back.
+CITIES_PAUSED = os.environ.get("CITIES_PAUSED", "1") == "1"
+if CITIES_PAUSED:
+    OPEN_JAW = []
 OPEN_JAW_COMBOS = {f"{g}:{x}-{y}" for g, a, b in OPEN_JAW for x, y in ((a, b), (b, a))}
 
 # Multi-stop trips (Jack, 11-22): home -> stop 1 (n nights) -> stop 2 (m nights) -> home.
@@ -1201,7 +1206,7 @@ def build_site(c, current):
     start, end = departure_window(STAYS[-1])[0], departure_window(STAYS[0])[1]
 
     sections = []
-    for g in GROUPS:
+    for g in ([] if CITIES_PAUSED else GROUPS):
         names = {rkey(g, d[0]): (d[0], d[1]) for d in g["dests"]}
         order = sorted((k for k in names if k in lows),
                        key=lambda k: current[k][2] if k in current else lows[k][0])
@@ -1398,7 +1403,7 @@ def main():
     run_stays = STAYS if flex else [STAY_DAYS]
     log(f"{'/'.join(map(str, run_stays))}-night trips{' (daily all-lengths check)' if flex else ''}, "
         f"window {pretty(TRIP_START.isoformat())} to {pretty(TRIP_END.isoformat())}, {stops_label()}")
-    routes = [(g, d) for g in GROUPS for d in g["dests"]]
+    routes = [] if CITIES_PAUSED else [(g, d) for g in GROUPS for d in g["dests"]]
     names = {rkey(g, d[0]): (d[1] if g["key"] == HOME else f"{d[1]} from DC", d[0]) for g, d in routes}
     cal = fetch_all([((rkey(g, code), stay), cheapest_dates, (g, code, seed, stay))
                      for g, (code, city, seed) in routes for stay in run_stays
@@ -1555,7 +1560,7 @@ def main():
     c.execute("DELETE FROM prices WHERE seen < datetime('now', ?)", (f"-{HISTORY_DAYS} days",))
     c.commit()
     c.close()
-    if errors == len(routes):
+    if routes and errors == len(routes):
         sys.exit("every route failed")
 
 
